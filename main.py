@@ -4,17 +4,12 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from sklearn.preprocessing import MinMaxScaler
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import Dense, LSTM, Dropout, Bidirectional
-from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
-from fpdf import FPDF
 import datetime
-import io
-import requests
-from bs4 import BeautifulSoup
 import warnings
 warnings.filterwarnings('ignore')
+
+# Heavy imports (TensorFlow, sklearn, fpdf) are loaded lazily inside
+# the AI analysis button handler so the app starts instantly.
 
 # --- 1. ENHANCED THEME & UI ---
 st.set_page_config(page_title="AlphaForecaster Pro", layout="wide", page_icon="📈")
@@ -79,12 +74,43 @@ with st.sidebar:
     
     # Advanced Options
     with st.expander("⚙️ Advanced Settings"):
+        # Performance Mode
+        st.subheader("⚡ Performance Mode")
+        speed_preset = st.radio(
+            "Choose Speed",
+            ["⚡ Fast (1-2 min)", "⚖️ Balanced (3-4 min)", "🎯 Best Accuracy (5-7 min)"],
+            index=0,
+            help="Fast mode: 20 epochs, 30-day lookback | Balanced: 50/60 | Accurate: 80/90"
+        )
+
+        if "Fast" in speed_preset:
+            default_epochs = 20
+            default_lookback = 30
+            batch_size = 64
+        elif "Balanced" in speed_preset:
+            default_epochs = 50
+            default_lookback = 60
+            batch_size = 32
+        else:
+            default_epochs = 80
+            default_lookback = 90
+            batch_size = 16
+
         data_range = st.selectbox("Historical Data Range", 
                                   ["1 Year", "2 Years", "3 Years", "5 Years", "Max"],
-                                  index=2)
+                                  index=1) # Changed default to 2 Years
+        
+        model_complexity = st.radio(
+            "Model Complexity",
+            ["Fast (Single Layer)", "Standard (Multi Layer)"],
+            index=0 if "Fast" in speed_preset else 1,
+            help="Fast model trains 50% quicker"
+        )
+
         model_type = st.selectbox("Model Architecture", 
-                                  ["Standard LSTM", "Bidirectional LSTM", "Stacked LSTM"])
-        epochs = st.select_slider("Training Epochs", options=[5, 10, 20, 50, 100], value=20)
+                                  ["GRU (Fast & Accurate)", "Standard LSTM", "Bidirectional LSTM", "Stacked LSTM"])
+        
+        epochs = st.select_slider("Training Epochs (Fine-tune)", options=[5, 10, 20, 50, 100], value=default_epochs)
         forecast_days = st.slider("Forecast Days", 7, 90, 30)
     
     st.divider()
@@ -138,6 +164,7 @@ def get_stock_info(symbol):
     except:
         return {}
 
+@st.cache_data(ttl=3600)
 def calculate_technical_indicators(df):
     """Calculate technical indicators"""
     # Moving Averages
@@ -171,6 +198,7 @@ def calculate_technical_indicators(df):
     
     return df
 
+@st.cache_data(ttl=3600)
 def calculate_risk_metrics(df):
     """Calculate risk metrics"""
     returns = df['Close'].pct_change().dropna()
@@ -201,10 +229,10 @@ def calculate_risk_metrics(df):
 # Load data
 data = load_data(ticker, data_range)
 comp_data = load_data(ticker2, data_range) if compare_on else None
-stock_info = get_stock_info(ticker)
 
 # --- 4. MAIN INTERFACE ---
 if data is not None:
+    stock_info = get_stock_info(ticker)  # fetch only when data is available
     # Calculate indicators
     data = calculate_technical_indicators(data)
     risk_metrics = calculate_risk_metrics(data)
@@ -282,9 +310,9 @@ if data is not None:
         )
         
         # Volume
-        colors = ['red' if data['Close'].iloc[i] < data['Close'].iloc[i-1] else 'green' 
-                 for i in range(1, len(data))]
-        colors.insert(0, 'green')
+        # vectorized: True → 'green', False → 'red'
+        colors = np.where(data['Close'].values >= np.roll(data['Close'].values, 1), 'green', 'red').tolist()
+        colors[0] = 'green'
         
         fig.add_trace(
             go.Bar(x=data.index, y=data['Volume'], name='Volume',
@@ -434,320 +462,388 @@ if data is not None:
             - **Forecast Horizon:** {forecast_days} Days
             """)
         
-        if st.button("🚀 EXECUTE AI ANALYSIS", type="primary", use_container_width=True):
-            with st.spinner("Training neural network... This may take a moment."):
-                # Data Preparation
-                scaler = MinMaxScaler(feature_range=(0,1))
-                scaled = scaler.fit_transform(data[['Close']].values)
-                win = 60
-                X, y = [], []
-                for i in range(win, len(scaled)):
-                    X.append(scaled[i-win:i, 0])
-                    y.append(scaled[i, 0])
-                X, y = np.array(X), np.array(y)
-                X = X.reshape(X.shape[0], X.shape[1], 1)
-                split = int(len(X) * 0.8)
-                X_train, X_test, y_train, y_test = X[:split], X[split:], y[:split], y[split:]
+        # Initialize session state for caching
+        if 'last_prediction' not in st.session_state:
+            st.session_state.last_prediction = {}
+
+        cache_key = f"{ticker}_{data_range}_{epochs}_{model_type}_{forecast_days}_{model_complexity}"
+        
+        if cache_key in st.session_state.last_prediction:
+            st.info("♻️ Using cached prediction from this session!")
+            cached_data = st.session_state.last_prediction[cache_key]
+            show_cached = True
+        else:
+            show_cached = False
+
+        jump_to_results = False
+        if show_cached:
+            if st.button("🔄 RE-RUN AI ANALYSIS", type="secondary", use_container_width=True):
+                st.session_state.last_prediction.pop(cache_key, None)
+                st.rerun()
+            
+            # Retrieve from cache
+            c = cached_data
+            train_preds, test_preds, y_test_actual = c['train_preds'], c['test_preds'], c['y_test_actual']
+            rmse, mae, r2, mape = c['rmse'], c['mae'], c['r2'], c['mape']
+            f_prices, f_dates = c['f_prices'], c['f_dates']
+            history_data = c['history']
+            rec, confidence = c['rec'], c['confidence']
+            avg_f, trend_strength = c['avg_f'], c['trend_strength']
+            historical_dates, errors, forecast_df = c['historical_dates'], c['errors'], c['forecast_df']
+            jump_to_results = True
+        else:
+            if st.button("🚀 EXECUTE AI ANALYSIS", type="primary", use_container_width=True):
+                with st.spinner("Initializing AI Engine... (Loading optimized modules)"):
+                    from sklearn.preprocessing import MinMaxScaler
+                    from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+                    import tensorflow as tf
+                    from tensorflow.keras.models import Sequential
+                    from tensorflow.keras.layers import Dense, LSTM, GRU, Dropout, Bidirectional
+                    from tensorflow.keras.callbacks import EarlyStopping
                 
-                # Model Building based on selection
-                if model_type == "Bidirectional LSTM":
-                    model = Sequential([
-                        Bidirectional(LSTM(50, return_sequences=True, input_shape=(win, 1))),
-                        Dropout(0.2),
-                        Bidirectional(LSTM(50, return_sequences=False)),
-                        Dropout(0.2),
-                        Dense(25),
-                        Dense(1)
-                    ])
-                elif model_type == "Stacked LSTM":
-                    model = Sequential([
-                        LSTM(100, return_sequences=True, input_shape=(win, 1)),
-                        Dropout(0.3),
-                        LSTM(50, return_sequences=True),
-                        Dropout(0.2),
-                        LSTM(50, return_sequences=False),
-                        Dropout(0.2),
-                        Dense(25),
-                        Dense(1)
-                    ])
-                else:  # Standard LSTM
-                    model = Sequential([
-                        LSTM(50, return_sequences=True, input_shape=(win, 1)),
-                        Dropout(0.2),
-                        LSTM(50, return_sequences=False),
-                        Dropout(0.2),
-                        Dense(25),
-                        Dense(1)
-                    ])
-                
-                model.compile(optimizer='adam', loss='mean_squared_error')
-                
-                # Training with progress
-                progress_bar = st.progress(0)
-                status_text = st.empty()
-                
-                class TrainingCallback:
-                    def __init__(self):
-                        self.epoch_count = 0
+                with st.spinner("Training neural network... This may take a moment."):
+                    # Data Preparation
+                    scaler = MinMaxScaler(feature_range=(0,1))
+                    scaled = scaler.fit_transform(data[['Close']].values)
+                    win = default_lookback  # respects speed preset (30/60/90)
+                    X, y = [], []
+                    for i in range(win, len(scaled)):
+                        X.append(scaled[i-win:i, 0])
+                        y.append(scaled[i, 0])
+                    X, y = np.array(X), np.array(y)
+                    X = X.reshape(X.shape[0], X.shape[1], 1)
+                    split = int(len(X) * 0.8)
+                    X_train, X_test, y_train, y_test = X[:split], X[split:], y[:split], y[split:]
                     
-                    def on_epoch_end(self, epoch, logs=None):
-                        self.epoch_count += 1
-                        progress = self.epoch_count / epochs
-                        progress_bar.progress(progress)
-                        status_text.text(f"Training... Epoch {self.epoch_count}/{epochs}")
-                
-                # Train model
-                history = model.fit(X_train, y_train, epochs=epochs, batch_size=32, 
-                                   verbose=0, validation_split=0.1)
-                
-                progress_bar.progress(1.0)
-                status_text.text("Training Complete! ✅")
-                
-                # Predictions
-                train_preds = scaler.inverse_transform(model.predict(X_train, verbose=0))
-                test_preds = scaler.inverse_transform(model.predict(X_test, verbose=0))
-                y_test_actual = scaler.inverse_transform(y_test.reshape(-1, 1))
-                
-                # Performance Metrics
-                rmse = np.sqrt(mean_squared_error(y_test_actual, test_preds))
-                mae = mean_absolute_error(y_test_actual, test_preds)
-                r2 = r2_score(y_test_actual, test_preds)
-                mape = np.mean(np.abs((y_test_actual - test_preds) / y_test_actual)) * 100
-                
-                st.success("🎉 Model Training Completed Successfully!")
-                
-                # Display Metrics
-                st.subheader("📊 Model Performance Metrics")
-                met_col1, met_col2, met_col3, met_col4 = st.columns(4)
-                met_col1.metric("RMSE", f"{curr}{rmse:.2f}")
-                met_col2.metric("MAE", f"{curr}{mae:.2f}")
-                met_col3.metric("R² Score", f"{r2:.4f}")
-                met_col4.metric("MAPE", f"{mape:.2f}%")
-                
-                # Future Prediction
-                lb = scaled[-win:].reshape(1, win, 1)
-                future = []
-                for _ in range(forecast_days):
-                    p = model.predict(lb, verbose=0)
-                    future.append(p[0,0])
-                    lb = np.append(lb[:, 1:, :], p.reshape(1,1,1), axis=1)
-                
-                f_prices = scaler.inverse_transform(np.array(future).reshape(-1,1))
-                f_dates = pd.date_range(data.index[-1], periods=forecast_days+1)[1:]
-                
-                # AI Decision Logic (Enhanced)
-                avg_f = np.mean(f_prices)
-                trend_strength = (avg_f - last_p) / last_p * 100
-                
-                st.subheader("🎯 AI Trading Signal")
-                
-                if trend_strength > 5:
-                    st.markdown('<div class="signal-card buy">🚀 STRONG BUY SIGNAL</div>', 
-                               unsafe_allow_html=True)
-                    rec = f"Strong bullish momentum detected. Expected upside: {trend_strength:.2f}%"
-                    confidence = "High" if r2 > 0.8 else "Moderate"
-                elif trend_strength < -5:
-                    st.markdown('<div class="signal-card sell">⚠️ STRONG SELL SIGNAL</div>', 
-                               unsafe_allow_html=True)
-                    rec = f"Strong bearish momentum detected. Expected downside: {abs(trend_strength):.2f}%"
-                    confidence = "High" if r2 > 0.8 else "Moderate"
-                elif trend_strength > 2:
-                    st.markdown('<div class="signal-card buy">📈 MODERATE BUY</div>', 
-                               unsafe_allow_html=True)
-                    rec = f"Moderate bullish trend. Expected upside: {trend_strength:.2f}%"
-                    confidence = "Moderate"
-                elif trend_strength < -2:
-                    st.markdown('<div class="signal-card sell">📉 MODERATE SELL</div>', 
-                               unsafe_allow_html=True)
-                    rec = f"Moderate bearish trend. Expected downside: {abs(trend_strength):.2f}%"
-                    confidence = "Moderate"
-                else:
-                    st.markdown('<div class="signal-card hold">⚖️ HOLD / NEUTRAL</div>', 
-                               unsafe_allow_html=True)
-                    rec = f"Sideways movement expected. Price range: ±{abs(trend_strength):.2f}%"
-                    confidence = "Low"
-                
-                col_rec1, col_rec2 = st.columns(2)
-                with col_rec1:
-                    st.write(f"**AI Recommendation:** {rec}")
-                    st.write(f"**Confidence Level:** {confidence}")
-                with col_rec2:
-                    st.write(f"**Current Price:** {curr}{last_p:.2f}")
-                    st.write(f"**Predicted Avg (30d):** {curr}{avg_f:.2f}")
-                
-                # Visualization
-                st.subheader("📈 Prediction Visualization")
-                
-                # Create comprehensive chart
-                fig_pred = make_subplots(
-                    rows=2, cols=1,
-                    shared_xaxes=True,
-                    vertical_spacing=0.08,
-                    subplot_titles=('Price Prediction', 'Prediction Error'),
-                    row_heights=[0.7, 0.3]
-                )
-                
-                # Historical and Predicted
-                historical_dates = data.index[split+win:]
-                fig_pred.add_trace(
-                    go.Scatter(x=historical_dates, y=y_test_actual.flatten(),
-                              name='Actual Price', line=dict(color='cyan', width=2)),
-                    row=1, col=1
-                )
-                fig_pred.add_trace(
-                    go.Scatter(x=historical_dates, y=test_preds.flatten(),
-                              name='Predicted Price', line=dict(color='magenta', width=2)),
-                    row=1, col=1
-                )
-                fig_pred.add_trace(
-                    go.Scatter(x=f_dates, y=f_prices.flatten(),
-                              name='Future Forecast', 
-                              line=dict(color='yellow', width=3, dash='dash')),
-                    row=1, col=1
-                )
-                
-                # Prediction Error
-                errors = y_test_actual.flatten() - test_preds.flatten()
-                fig_pred.add_trace(
-                    go.Bar(x=historical_dates, y=errors, name='Prediction Error',
-                          marker=dict(color=errors, colorscale='RdYlGn', 
-                                     cmid=0, showscale=True)),
-                    row=2, col=1
-                )
-                
-                fig_pred.update_layout(
-                    template="plotly_dark",
-                    height=700,
-                    showlegend=True,
-                    hovermode='x unified'
-                )
-                
-                st.plotly_chart(fig_pred, use_container_width=True)
-                
-                # Forecast Table
-                st.subheader("📅 Detailed Forecast Table")
-                forecast_df = pd.DataFrame({
-                    'Date': f_dates,
-                    'Predicted Price': f_prices.flatten(),
-                    'Change from Today': f_prices.flatten() - last_p,
-                    'Change %': ((f_prices.flatten() - last_p) / last_p * 100)
-                })
-                st.dataframe(forecast_df.style.format({
-                    'Predicted Price': f'{curr}{{:.2f}}',
-                    'Change from Today': f'{curr}{{:.2f}}',
-                    'Change %': '{:.2f}%'
-                }), use_container_width=True)
-                
-                # Training History
-                with st.expander("📊 View Training History"):
-                    fig_history = go.Figure()
-                    fig_history.add_trace(go.Scatter(
-                        y=history.history['loss'],
-                        name='Training Loss',
-                        line=dict(color='red')
-                    ))
-                    if 'val_loss' in history.history:
-                        fig_history.add_trace(go.Scatter(
-                            y=history.history['val_loss'],
-                            name='Validation Loss',
-                            line=dict(color='blue')
-                        ))
-                    fig_history.update_layout(
-                        template="plotly_dark",
-                        title="Training & Validation Loss",
-                        xaxis_title="Epoch",
-                        yaxis_title="Loss",
-                        height=400
+                    # Model Building based on selection
+                    if model_complexity == "Fast (Single Layer)":
+                        if "GRU" in model_type:
+                            model = Sequential([
+                                GRU(units=32, return_sequences=False, input_shape=(win, 1)),
+                                Dropout(0.2),
+                                Dense(units=1)
+                            ])
+                        else:
+                            model = Sequential([
+                                LSTM(units=32, return_sequences=False, input_shape=(win, 1)),
+                                Dropout(0.2),
+                                Dense(units=1)
+                            ])
+                    elif model_type == "GRU (Fast & Accurate)":
+                        model = Sequential([
+                            GRU(50, return_sequences=True, input_shape=(win, 1)),
+                            Dropout(0.2),
+                            GRU(50, return_sequences=False),
+                            Dropout(0.2),
+                            Dense(25),
+                            Dense(1)
+                        ])
+                    elif model_type == "Bidirectional LSTM":
+                        model = Sequential([
+                            Bidirectional(LSTM(50, return_sequences=True, input_shape=(win, 1))),
+                            Dropout(0.2),
+                            Bidirectional(LSTM(50, return_sequences=False)),
+                            Dropout(0.2),
+                            Dense(25),
+                            Dense(1)
+                        ])
+                    elif model_type == "Stacked LSTM":
+                        model = Sequential([
+                            LSTM(100, return_sequences=True, input_shape=(win, 1)),
+                            Dropout(0.3),
+                            LSTM(50, return_sequences=True),
+                            Dropout(0.2),
+                            LSTM(50, return_sequences=False),
+                            Dropout(0.2),
+                            Dense(25),
+                            Dense(1)
+                        ])
+                    else:  # Standard LSTM
+                        model = Sequential([
+                            LSTM(50, return_sequences=True, input_shape=(win, 1)),
+                            Dropout(0.2),
+                            LSTM(50, return_sequences=False),
+                            Dropout(0.2),
+                            Dense(25),
+                            Dense(1)
+                        ])
+                    
+                    model.compile(optimizer='adam', loss='mean_squared_error')
+                    
+                    # Training with enhanced progress
+                    progress_container = st.container()
+                    with progress_container:
+                        stat_col1, stat_col2, stat_col3, stat_col4 = st.columns(4)
+                        epoch_metric = stat_col1.empty()
+                        loss_metric = stat_col2.empty()
+                        time_metric = stat_col3.empty()
+                        eta_metric = stat_col4.empty()
+                        progress_bar = st.progress(0)
+                        status_text = st.empty()
+                    
+                    import time
+                    start_time = time.time()
+                    early_stop = EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True)
+
+                    import tensorflow as tf
+                    class EnhancedCallback(tf.keras.callbacks.Callback):
+                        def on_epoch_end(self, epoch, logs=None):
+                            progress = (epoch + 1) / epochs
+                            progress_bar.progress(progress)
+                            elapsed = time.time() - start_time
+                            eta = (elapsed / (epoch + 1)) * (epochs - epoch - 1)
+                            epoch_metric.metric("Epoch", f"{epoch + 1}/{epochs}")
+                            loss_metric.metric("Loss", f"{logs['loss']:.5f}")
+                            time_metric.metric("Time", f"{int(elapsed)}s")
+                            eta_metric.metric("ETA", f"{int(eta)}s")
+                    
+                    # Train model
+                    history = model.fit(
+                        X_train, y_train, 
+                        epochs=epochs, 
+                        batch_size=batch_size, 
+                        verbose=0, 
+                        validation_split=0.1,
+                        callbacks=[EnhancedCallback(), early_stop]
                     )
-                    st.plotly_chart(fig_history, use_container_width=True)
+                    
+                    progress_bar.progress(1.0)
+                    status_text.success(f"Training Complete! ✅ (Time: {int(time.time() - start_time)}s)")
+                    
+                    # Predictions
+                    train_preds = scaler.inverse_transform(model.predict(X_train, verbose=0))
+                    test_preds = scaler.inverse_transform(model.predict(X_test, verbose=0))
+                    y_test_actual = scaler.inverse_transform(y_test.reshape(-1, 1))
+                    
+                    # Performance Metrics
+                    rmse = np.sqrt(mean_squared_error(y_test_actual, test_preds))
+                    mae = mean_absolute_error(y_test_actual, test_preds)
+                    r2 = r2_score(y_test_actual, test_preds)
+                    mape = np.mean(np.abs((y_test_actual - test_preds) / y_test_actual)) * 100
+                    
+                    # Future Prediction
+                    lb = scaled[-win:].reshape(1, win, 1)
+                    future = []
+                    for _ in range(forecast_days):
+                        p = model(lb, training=False).numpy()
+                        future.append(p[0,0])
+                        lb = np.append(lb[:, 1:, :], p.reshape(1,1,1), axis=1)
+                    
+                    f_prices = scaler.inverse_transform(np.array(future).reshape(-1,1))
+                    f_dates = pd.date_range(data.index[-1], periods=forecast_days+1)[1:]
+                    
+                    # AI Decision Logic (Enhanced)
+                    avg_f = np.mean(f_prices)
+                    trend_strength = (avg_f - last_p) / last_p * 100
+                    
+                    if trend_strength > 5:
+                        rec = f"Strong bullish momentum detected. Expected upside: {trend_strength:.2f}%"
+                        confidence = "High" if r2 > 0.8 else "Moderate"
+                    elif trend_strength < -5:
+                        rec = f"Strong bearish momentum detected. Expected downside: {abs(trend_strength):.2f}%"
+                        confidence = "High" if r2 > 0.8 else "Moderate"
+                    elif trend_strength > 2:
+                        rec = f"Moderate bullish trend. Expected upside: {trend_strength:.2f}%"
+                        confidence = "Moderate"
+                    elif trend_strength < -2:
+                        rec = f"Moderate bearish trend. Expected downside: {abs(trend_strength):.2f}%"
+                        confidence = "Moderate"
+                    else:
+                        rec = f"Sideways movement expected. Price range: ±{abs(trend_strength):.2f}%"
+                        confidence = "Low"
+
+                    historical_dates = data.index[split+win:]
+                    errors = y_test_actual.flatten() - test_preds.flatten()
+                    
+                    forecast_df = pd.DataFrame({
+                        'Date': f_dates,
+                        'Predicted Price': f_prices.flatten(),
+                        'Change from Today': f_prices.flatten() - last_p,
+                        'Change %': ((f_prices.flatten() - last_p) / last_p * 100)
+                    })
+
+                    # Store history loss
+                    history_data = {
+                        'loss': [float(x) for x in history.history['loss']],
+                        'val_loss': [float(x) for x in history.history['val_loss']] if 'val_loss' in history.history else []
+                    }
+
+                    # Save to cache
+                    st.session_state.last_prediction[cache_key] = {
+                        'train_preds': train_preds, 'test_preds': test_preds, 'y_test_actual': y_test_actual,
+                        'rmse': rmse, 'mae': mae, 'r2': r2, 'mape': mape,
+                        'f_prices': f_prices, 'f_dates': f_dates,
+                        'history': history_data, 'rec': rec, 'confidence': confidence,
+                        'avg_f': avg_f, 'trend_strength': trend_strength,
+                        'historical_dates': historical_dates, 'errors': errors,
+                        'forecast_df': forecast_df
+                    }
+                    
+                    st.success("🎉 Analysis complete! Results cached for this session.")
+                jump_to_results = True
+
+        if jump_to_results:
+            # Display Metrics
+            st.subheader("📊 Model Performance Metrics")
+            met_col1, met_col2, met_col3, met_col4 = st.columns(4)
+            met_col1.metric("RMSE", f"{curr}{rmse:.2f}")
+            met_col2.metric("MAE", f"{curr}{mae:.2f}")
+            met_col3.metric("R² Score", f"{r2:.4f}")
+            met_col4.metric("MAPE", f"{mape:.2f}%")
+            
+            st.subheader("🎯 AI Trading Signal")
+            
+            if trend_strength > 5:
+                st.markdown('<div class="signal-card buy">🚀 STRONG BUY SIGNAL</div>', unsafe_allow_html=True)
+            elif trend_strength < -5:
+                st.markdown('<div class="signal-card sell">⚠️ STRONG SELL SIGNAL</div>', unsafe_allow_html=True)
+            elif trend_strength > 2:
+                st.markdown('<div class="signal-card buy">📈 MODERATE BUY</div>', unsafe_allow_html=True)
+            elif trend_strength < -2:
+                st.markdown('<div class="signal-card sell">📉 MODERATE SELL</div>', unsafe_allow_html=True)
+            else:
+                st.markdown('<div class="signal-card hold">⚖️ HOLD / NEUTRAL</div>', unsafe_allow_html=True)
+            
+            col_rec1, col_rec2 = st.columns(2)
+            with col_rec1:
+                st.write(f"**AI Recommendation:** {rec}")
+                st.write(f"**Confidence Level:** {confidence}")
+            with col_rec2:
+                st.write(f"**Current Price:** {curr}{last_p:.2f}")
+                st.write(f"**Predicted Avg (30d):** {curr}{avg_f:.2f}")
+            
+            # Visualization
+            st.subheader("📈 Prediction Visualization")
+            fig_pred = make_subplots(
+                rows=2, cols=1,
+                shared_xaxes=True,
+                vertical_spacing=0.08,
+                subplot_titles=('Price Prediction', 'Prediction Error'),
+                row_heights=[0.7, 0.3]
+            )
+            
+            fig_pred.add_trace(
+                go.Scatter(x=historical_dates, y=y_test_actual.flatten(),
+                           name='Actual Price', line=dict(color='cyan', width=2)),
+                row=1, col=1
+            )
+            fig_pred.add_trace(
+                go.Scatter(x=historical_dates, y=test_preds.flatten(),
+                           name='Predicted Price', line=dict(color='magenta', width=2)),
+                row=1, col=1
+            )
+            fig_pred.add_trace(
+                go.Scatter(x=f_dates, y=f_prices.flatten(),
+                           name='Future Forecast', 
+                           line=dict(color='yellow', width=3, dash='dash')),
+                row=1, col=1
+            )
+            
+            fig_pred.add_trace(
+                go.Bar(x=historical_dates, y=errors, name='Prediction Error',
+                      marker=dict(color=errors, colorscale='RdYlGn', cmid=0, showscale=True)),
+                row=2, col=1
+            )
+            
+            fig_pred.update_layout(template="plotly_dark", height=700, showlegend=True, hovermode='x unified')
+            st.plotly_chart(fig_pred, use_container_width=True)
+            
+            # Forecast Table
+            st.subheader("📅 Detailed Forecast Table")
+            st.dataframe(forecast_df.style.format({
+                'Predicted Price': f'{curr}{{:.2f}}',
+                'Change from Today': f'{curr}{{:.2f}}',
+                'Change %': '{:.2f}%'
+            }), use_container_width=True)
+            
+            # Training History
+            with st.expander("📊 View Training History"):
+                fig_history = go.Figure()
+                fig_history.add_trace(go.Scatter(y=history_data['loss'], name='Training Loss', line=dict(color='red')))
+                if history_data['val_loss']:
+                    fig_history.add_trace(go.Scatter(y=history_data['val_loss'], name='Validation Loss', line=dict(color='blue')))
+                fig_history.update_layout(template="plotly_dark", title="Training & Validation Loss", xaxis_title="Epoch", yaxis_title="Loss", height=400)
+                st.plotly_chart(fig_history, use_container_width=True)
+            
+            # Enhanced PDF Report
+            def make_enhanced_pdf():
+                from fpdf import FPDF
+                pdf = FPDF()
+                pdf.add_page()
+                pdf.set_font("Helvetica", 'B', 24)
+                pdf.cell(0, 15, f"AI Stock Analysis Report", ln=True, align='C')
+                pdf.set_font("Helvetica", 'B', 16)
+                pdf.cell(0, 10, f"{ticker} - {datetime.date.today()}", ln=True, align='C')
+                pdf.ln(10)
                 
-                # Enhanced PDF Report
-                def make_enhanced_pdf():
-                    pdf = FPDF()
-                    pdf.add_page()
-                    
-                    # Title
-                    pdf.set_font("Helvetica", 'B', 24)
-                    pdf.cell(0, 15, f"AI Stock Analysis Report", ln=True, align='C')
-                    pdf.set_font("Helvetica", 'B', 16)
-                    pdf.cell(0, 10, f"{ticker} - {datetime.date.today()}", ln=True, align='C')
-                    pdf.ln(10)
-                    
-                    # Executive Summary
-                    pdf.set_font("Helvetica", 'B', 14)
-                    pdf.cell(0, 10, "Executive Summary", ln=True)
-                    pdf.set_font("Helvetica", size=10)
-                    pdf.multi_cell(0, 6, f"This report presents a comprehensive AI-driven analysis of {ticker} using deep learning techniques. The {model_type} architecture was trained on {len(data)} historical data points to forecast {forecast_days}-day price movements.")
-                    pdf.ln(5)
-                    
-                    # Model Performance
-                    pdf.set_font("Helvetica", 'B', 14)
-                    pdf.cell(0, 10, "Model Performance Metrics", ln=True)
-                    pdf.set_font("Helvetica", size=10)
-                    pdf.cell(0, 7, f"Root Mean Squared Error (RMSE): {curr}{rmse:.4f}", ln=True)
-                    pdf.cell(0, 7, f"Mean Absolute Error (MAE): {curr}{mae:.4f}", ln=True)
-                    pdf.cell(0, 7, f"R-Squared Score: {r2:.4f}", ln=True)
-                    pdf.cell(0, 7, f"Mean Absolute Percentage Error: {mape:.2f}%", ln=True)
-                    pdf.ln(5)
-                    
-                    # Trading Signal
-                    pdf.set_font("Helvetica", 'B', 14)
-                    pdf.cell(0, 10, "AI Trading Signal", ln=True)
-                    pdf.set_font("Helvetica", 'B', 11)
-                    pdf.cell(0, 7, f"Recommendation: {rec}", ln=True)
-                    pdf.set_font("Helvetica", size=10)
-                    pdf.cell(0, 7, f"Confidence Level: {confidence}", ln=True)
-                    pdf.cell(0, 7, f"Expected Trend: {trend_strength:+.2f}%", ln=True)
-                    pdf.ln(5)
-                    
-                    # Risk Metrics
-                    pdf.set_font("Helvetica", 'B', 14)
-                    pdf.cell(0, 10, "Risk Assessment", ln=True)
-                    pdf.set_font("Helvetica", size=10)
-                    pdf.cell(0, 7, f"Sharpe Ratio: {risk_metrics['sharpe_ratio']:.2f}", ln=True)
-                    pdf.cell(0, 7, f"Maximum Drawdown: {risk_metrics['max_drawdown']:.2f}%", ln=True)
-                    pdf.cell(0, 7, f"Value at Risk (95%): {risk_metrics['var_95']:.2f}%", ln=True)
-                    pdf.cell(0, 7, f"Annualized Volatility: {risk_metrics['volatility']:.2f}%", ln=True)
-                    pdf.ln(5)
-                    
-                    # Technical Indicators
-                    pdf.set_font("Helvetica", 'B', 14)
-                    pdf.cell(0, 10, "Technical Indicators", ln=True)
-                    pdf.set_font("Helvetica", size=10)
-                    pdf.cell(0, 7, f"Current Price: {curr}{last_p:.2f}", ln=True)
-                    pdf.cell(0, 7, f"RSI (14): {data['RSI'].iloc[-1]:.2f}", ln=True)
-                    pdf.cell(0, 7, f"SMA 50: {curr}{data['SMA_50'].iloc[-1]:.2f}", ln=True)
-                    pdf.cell(0, 7, f"SMA 200: {curr}{data['SMA_200'].iloc[-1]:.2f}", ln=True)
-                    pdf.ln(5)
-                    
-                    # Forecast Data
-                    pdf.set_font("Helvetica", 'B', 14)
-                    pdf.cell(0, 10, "Price Forecast (Next 15 Days)", ln=True)
-                    pdf.set_font("Courier", size=9)
-                    pdf.cell(50, 6, "Date", border=1)
-                    pdf.cell(50, 6, "Predicted Price", border=1)
-                    pdf.cell(50, 6, "Change %", border=1, ln=True)
-                    
-                    for i in range(min(15, len(f_dates))):
-                        pdf.cell(50, 6, f"{f_dates[i].date()}", border=1)
-                        pdf.cell(50, 6, f"{curr}{f_prices[i][0]:.2f}", border=1)
-                        change_pct = ((f_prices[i][0] - last_p) / last_p * 100)
-                        pdf.cell(50, 6, f"{change_pct:+.2f}%", border=1, ln=True)
-                    
-                    pdf.ln(10)
-                    pdf.set_font("Helvetica", 'I', 8)
-                    pdf.multi_cell(0, 5, "Disclaimer: This report is generated by AI and is for informational purposes only. It should not be considered as financial advice. Please consult with a qualified financial advisor before making investment decisions.")
-                    
-                    return bytes(pdf.output())
+                pdf.set_font("Helvetica", 'B', 14)
+                pdf.cell(0, 10, "Executive Summary", ln=True)
+                pdf.set_font("Helvetica", size=10)
+                pdf.multi_cell(0, 6, f"This report presents a comprehensive AI-driven analysis of {ticker} using deep learning techniques. The {model_type} architecture was trained on {len(data)} historical data points to forecast {forecast_days}-day price movements.")
+                pdf.ln(5)
                 
-                st.download_button(
-                    "📥 Download Comprehensive PDF Report",
-                    data=make_enhanced_pdf(),
-                    file_name=f"AI_Analysis_{s1}_{datetime.date.today()}.pdf",
-                    mime="application/pdf",
-                    type="primary",
-                    use_container_width=True
-                )
+                pdf.set_font("Helvetica", 'B', 14)
+                pdf.cell(0, 10, "Model Performance Metrics", ln=True)
+                pdf.set_font("Helvetica", size=10)
+                pdf.cell(0, 7, f"Root Mean Squared Error (RMSE): {curr}{rmse:.4f}", ln=True)
+                pdf.cell(0, 7, f"Mean Absolute Error (MAE): {curr}{mae:.4f}", ln=True)
+                pdf.cell(0, 7, f"R-Squared Score: {r2:.4f}", ln=True)
+                pdf.cell(0, 7, f"Mean Absolute Percentage Error: {mape:.2f}%", ln=True)
+                pdf.ln(5)
+                
+                pdf.set_font("Helvetica", 'B', 14)
+                pdf.cell(0, 10, "AI Trading Signal", ln=True)
+                pdf.set_font("Helvetica", 'B', 11)
+                pdf.cell(0, 7, f"Recommendation: {rec}", ln=True)
+                pdf.set_font("Helvetica", size=10)
+                pdf.cell(0, 7, f"Confidence Level: {confidence}", ln=True)
+                pdf.cell(0, 7, f"Expected Trend: {trend_strength:+.2f}%", ln=True)
+                pdf.ln(5)
+                
+                pdf.set_font("Helvetica", 'B', 14)
+                pdf.cell(0, 10, "Risk Assessment", ln=True)
+                pdf.set_font("Helvetica", size=10)
+                pdf.cell(0, 7, f"Sharpe Ratio: {risk_metrics['sharpe_ratio']:.2f}", ln=True)
+                pdf.cell(0, 7, f"Maximum Drawdown: {risk_metrics['max_drawdown']:.2f}%", ln=True)
+                pdf.cell(0, 7, f"Value at Risk (95%): {risk_metrics['var_95']:.2f}%", ln=True)
+                pdf.cell(0, 7, f"Annualized Volatility: {risk_metrics['volatility']:.2f}%", ln=True)
+                pdf.ln(5)
+                
+                pdf.set_font("Helvetica", 'B', 14)
+                pdf.cell(0, 10, "Technical Indicators", ln=True)
+                pdf.set_font("Helvetica", size=10)
+                pdf.cell(0, 7, f"Current Price: {curr}{last_p:.2f}", ln=True)
+                pdf.cell(0, 7, f"RSI (14): {data['RSI'].iloc[-1]:.2f}", ln=True)
+                pdf.cell(0, 7, f"SMA 50: {curr}{data['SMA_50'].iloc[-1]:.2f}", ln=True)
+                pdf.cell(0, 7, f"SMA 200: {curr}{data['SMA_200'].iloc[-1]:.2f}", ln=True)
+                pdf.ln(5)
+                
+                pdf.set_font("Helvetica", 'B', 14)
+                pdf.cell(0, 10, "Price Forecast (Next 15 Days)", ln=True)
+                pdf.set_font("Courier", size=9)
+                pdf.cell(50, 6, "Date", border=1)
+                pdf.cell(50, 6, "Predicted Price", border=1)
+                pdf.cell(50, 6, "Change %", border=1, ln=True)
+                
+                for i in range(min(15, len(f_dates))):
+                    pdf.cell(50, 6, f"{f_dates[i].date()}", border=1)
+                    pdf.cell(50, 6, f"{curr}{f_prices[i][0]:.2f}", border=1)
+                    change_pct = ((f_prices[i][0] - last_p) / last_p * 100)
+                    pdf.cell(50, 6, f"{change_pct:+.2f}%", border=1, ln=True)
+                
+                pdf.ln(10)
+                pdf.set_font("Helvetica", 'I', 8)
+                pdf.multi_cell(0, 5, "Disclaimer: This report is generated by AI and is for informational purposes only. It should not be considered as financial advice. Please consult with a qualified financial advisor before making investment decisions.")
+                return bytes(pdf.output())
+            
+            st.download_button(
+                "📥 Download Comprehensive PDF Report",
+                data=make_enhanced_pdf(),
+                file_name=f"AI_Analysis_{s1}_{datetime.date.today()}.pdf",
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True
+            )
 
     # --- TAB 4: RISK DASHBOARD ---
     with tabs[3]:
